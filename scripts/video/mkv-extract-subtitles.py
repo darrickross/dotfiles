@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-Extract the image-based (Blu-ray PGS) subtitles from .mkv files and OCR them
-to a text transcript, so dialogue can be searched to identify an episode.
+Extract the image-based subtitles (Blu-ray PGS or DVD VobSub) from .mkv files
+and OCR them to a text transcript, so dialogue can be searched to identify an episode.
 
 Pipeline per file:
-  mkvmerge -J          pick the subtitle track (default: first non-forced English PGS)
-  ffmpeg -c:s copy     pull that track out as a .sup stream (optionally only the first N minutes)
-  built-in PGS parser  decode each subtitle bitmap (no Pillow needed)
+  mkvmerge -J          pick the subtitle track (default: first non-forced English one)
+  ffmpeg -c:s copy     pull that track out (optionally only the first N minutes);
+                       PGS as a .sup stream, VobSub as .mks then mkvextract to .idx/.sub
+  built-in parsers     decode each subtitle bitmap (no Pillow needed)
   tesseract            OCR each bitmap
 
 Output goes to --out-dir (default ./mkv-extract-subtitles), NOT next to the video, so Plex
@@ -17,8 +18,8 @@ relative folder layout is mirrored under --out-dir.
   mkv-extract-subtitles.py "Season 07/" --first-minutes 5 --out-dir /tmp/subs
   mkv-extract-subtitles.py "Season 07/" --agent        # JSON Lines summary on stdout
 
-Only HDMV PGS tracks are supported (DVD VobSub and text tracks are reported
-as errors). Requires mkvmerge, ffmpeg and tesseract on PATH.
+Text subtitle tracks are not supported and are reported as errors. Requires
+mkvmerge, mkvextract, ffmpeg and tesseract on PATH.
 
 OCR is imperfect (I/l confusion, odd punctuation); treat the output as search
 material, not as a subtitle file to ship.
@@ -27,6 +28,7 @@ material, not as a subtitle file to ship.
 import argparse
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -39,6 +41,7 @@ PGS_MAGIC = b"PG"
 SEG_PDS, SEG_ODS, SEG_PCS, SEG_WDS, SEG_END = 0x14, 0x15, 0x16, 0x17, 0x80
 PAD = 12  # white border around each bitmap; tesseract does better with a margin
 TAIL_MS = 3000  # assumed display time when a subtitle is never explicitly cleared
+VOBSUB_SCALE = 2  # DVD bitmaps are small; tesseract reads them better enlarged
 
 
 # ---------------------------------------------------------------------------
@@ -59,7 +62,11 @@ def fmt_ts(ms: int, sep: str = ".") -> str:
 
 
 def require_tools() -> None:
-    missing = [t for t in ("mkvmerge", "ffmpeg", "tesseract") if not shutil.which(t)]
+    missing = [
+        t
+        for t in ("mkvmerge", "mkvextract", "ffmpeg", "tesseract")
+        if not shutil.which(t)
+    ]
     if missing:
         sys.exit(
             f"Missing required tool(s): {', '.join(missing)}. "
@@ -118,11 +125,14 @@ def pick_track(path: Path, lang: str, track_id: int | None) -> tuple[int, dict]:
     return candidates[0]
 
 
-def extract_sup(path: Path, ordinal: int, out: Path, first_minutes: float | None) -> None:
+def extract_track(
+    path: Path, ordinal: int, out: Path, fmt: str, first_minutes: float | None
+) -> None:
+    """Copy one subtitle track into its own file (fmt: ffmpeg muxer name)."""
     cmd = ["ffmpeg", "-v", "error", "-y", "-i", str(path), "-map", f"0:s:{ordinal}"]
     if first_minutes:
         cmd += ["-t", str(int(first_minutes * 60))]
-    cmd += ["-c:s", "copy", "-f", "sup", str(out)]
+    cmd += ["-c:s", "copy", "-f", fmt, str(out)]
     r = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if r.returncode != 0 or not out.exists():
         raise RuntimeError(f"ffmpeg extract failed: {r.stderr.strip()}")
@@ -250,23 +260,210 @@ def parse_pgs(data: bytes) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
+# VobSub parsing
+# ---------------------------------------------------------------------------
+
+
+def parse_idx(text: str) -> tuple[list[tuple[int, int, int]], list[tuple[int, int]]]:
+    """
+    Parse a VobSub .idx into (palette, entries):
+      palette = 16 x (r, g, b) reduced to (luma, 0); entries = [(start ms, filepos)]
+    """
+    m = re.search(r"^palette:(.*)$", text, re.MULTILINE)
+    if not m:
+        raise RuntimeError("VobSub index has no palette")
+    luma = []
+    for rgb in m.group(1).split(","):
+        r, g, b = bytes.fromhex(rgb.strip())
+        luma.append(round(0.299 * r + 0.587 * g + 0.114 * b))
+    entries = []
+    for h, mn, s, ms, pos in re.findall(
+        r"^timestamp: (\d+):(\d+):(\d+):(\d+), filepos: ([0-9a-fA-F]+)",
+        text,
+        re.MULTILINE,
+    ):
+        start = ((int(h) * 60 + int(mn)) * 60 + int(s)) * 1000 + int(ms)
+        entries.append((start, int(pos, 16)))
+    return luma, entries
+
+
+def read_spu(chunk: bytes) -> bytes:
+    """Reassemble one subtitle packet from the MPEG program stream around it."""
+    spu = bytearray()
+    stream = None
+    pos, n = 0, len(chunk)
+    while pos + 6 <= n:
+        if chunk[pos : pos + 3] != b"\x00\x00\x01":
+            pos += 1
+            continue
+        code = chunk[pos + 3]
+        if code == 0xBA:  # pack header, with optional stuffing
+            if pos + 14 > n:
+                break
+            pos += 14 + (chunk[pos + 13] & 0x07)
+            continue
+        size = struct.unpack(">H", chunk[pos + 4 : pos + 6])[0]
+        body = chunk[pos + 6 : pos + 6 + size]
+        pos += 6 + size
+        if code != 0xBD or len(body) < 4:  # only private stream 1 holds subtitles
+            continue
+        start = 3 + body[2]  # skip PES flags and header
+        if start >= len(body):
+            continue
+        if stream is None:
+            stream = body[start]
+        if body[start] == stream:
+            spu.extend(body[start + 1 :])
+        if len(spu) >= 2 and len(spu) >= struct.unpack(">H", spu[:2])[0]:
+            break
+    return bytes(spu)
+
+
+def decode_vobsub_rle(
+    spu: bytes, w: int, h: int, offsets: tuple[int, int]
+) -> list[bytearray]:
+    """Decode interlaced DVD run-length data into rows of 2-bit pixel values."""
+    rows = [bytearray(w) for _ in range(h)]
+    limit = len(spu) * 2
+    for field, offset in enumerate(offsets):
+        nib = offset * 2
+
+        def take() -> int:
+            nonlocal nib
+            if nib >= limit:
+                return 0
+            byte = spu[nib >> 1]
+            value = byte & 0x0F if nib & 1 else byte >> 4
+            nib += 1
+            return value
+
+        for y in range(field, h, 2):
+            x = 0
+            while x < w and nib < limit:
+                code = take()
+                for threshold in (0x4, 0x10, 0x40):
+                    if code >= threshold:
+                        break
+                    code = (code << 4) | take()
+                run = code >> 2 or w - x  # run 0 means "to the end of the line"
+                run = min(run, w - x)
+                rows[y][x : x + run] = bytes([code & 0x03]) * run
+                x += run
+            nib += nib & 1  # each line starts on a byte boundary
+    return rows
+
+
+def parse_spu(spu: bytes, luma: list[int]) -> dict | None:
+    """
+    Decode one subtitle packet:
+      {"delay": ms, "duration": ms or None, "object": (x, y, w, h, data, palette)}
+    """
+    if len(spu) < 4:
+        return None
+    ctrl = struct.unpack(">H", spu[2:4])[0]
+    start = stop = None
+    colors = alphas = area = offsets = None
+    seen: set[int] = set()
+
+    while ctrl not in seen and ctrl + 4 <= len(spu):
+        seen.add(ctrl)
+        date, following = struct.unpack(">HH", spu[ctrl : ctrl + 4])
+        ms = date * 1024 // 90
+        i = ctrl + 4
+        while i < len(spu):
+            cmd = spu[i]
+            i += 1
+            if cmd in (0x00, 0x01):  # (forced) start display
+                start = ms
+            elif cmd == 0x02:  # stop display
+                stop = ms
+            elif cmd in (0x03, 0x04):  # palette / alpha, listed for pixel 3..0
+                a, b = spu[i], spu[i + 1]
+                values = [b & 0x0F, b >> 4, a & 0x0F, a >> 4]
+                if cmd == 0x03:
+                    colors = values
+                else:
+                    alphas = values
+                i += 2
+            elif cmd == 0x05:  # display area, four 12-bit numbers
+                v = int.from_bytes(spu[i : i + 6], "big")
+                area = [(v >> shift) & 0xFFF for shift in (36, 24, 12, 0)]
+                i += 6
+            elif cmd == 0x06:  # offsets of the two interlaced fields
+                offsets = struct.unpack(">HH", spu[i : i + 4])
+                i += 4
+            elif cmd == 0x07:  # mid-subtitle colour changes; not needed for OCR
+                i += struct.unpack(">H", spu[i : i + 2])[0]
+            else:  # 0xFF end of sequence, or unknown
+                break
+        ctrl = following
+
+    if None in (start, colors, alphas, area, offsets):
+        return None
+    x1, x2, y1, y2 = area
+    w, h = x2 - x1 + 1, y2 - y1 + 1
+    if w <= 0 or h <= 0:
+        return None
+    # The brightest visible colour is the text; stretch it to full strength so
+    # dim palettes still render as dark ink. Outline and background become white.
+    visible = [luma[colors[v]] * alphas[v] / 15 for v in range(4)]
+    peak = max(visible) or 1
+    palette = {v: (round(255 * visible[v] / peak), 255) for v in range(4)}
+    return {
+        "delay": start,
+        "duration": None if stop is None else stop - start,
+        "object": (x1, y1, w, h, (spu, offsets), palette),
+    }
+
+
+def parse_vobsub(idx_text: str, data: bytes) -> list[dict]:
+    """Parse an .idx/.sub pair into display events shaped like parse_pgs output."""
+    luma, entries = parse_idx(idx_text)
+    events: list[dict] = []
+    for i, (stamp, pos) in enumerate(entries):
+        end_pos = entries[i + 1][1] if i + 1 < len(entries) else len(data)
+        try:
+            packet = parse_spu(read_spu(data[pos:end_pos]), luma)
+        except (IndexError, struct.error):
+            packet = None  # damaged packet: skip it, keep the rest
+        if packet is None:
+            continue
+        start = stamp + packet["delay"]
+        if packet["duration"] is not None:
+            end = start + packet["duration"]
+        elif i + 1 < len(entries):
+            end = min(entries[i + 1][0], start + TAIL_MS)
+        else:
+            end = start + TAIL_MS
+        events.append({"start": start, "end": end, "objects": [packet["object"]]})
+    return events
+
+
+# ---------------------------------------------------------------------------
 # Rendering + OCR
 # ---------------------------------------------------------------------------
 
 
-def render_pgm(w: int, h: int, rle: bytes, palette: dict) -> bytes:
+def render_pgm(
+    w: int, h: int, rows: list[bytearray], palette: dict, scale: int
+) -> bytes:
     """Render one subtitle bitmap as dark-text-on-white binary PGM."""
     # Opaque light fill -> near black, dark outline -> near white, transparent -> white.
     lut = bytearray([255] * 256)
     for idx, (y, a) in palette.items():
         lut[idx] = max(0, min(255, round(255 - y * (a / 255))))
-    rows = decode_rle(rle, w, h)
-    out_w, out_h = w + 2 * PAD, h + 2 * PAD
+    out_w, out_h = w * scale + 2 * PAD, h * scale + 2 * PAD
     blank = b"\xff" * out_w
     lines = [blank] * PAD
     border = b"\xff" * PAD
     for row in rows:
-        lines.append(border + bytes(row).translate(bytes(lut)) + border)
+        pixels = bytes(row).translate(bytes(lut))
+        if scale > 1:
+            wide = bytearray(w * scale)
+            for k in range(scale):
+                wide[k::scale] = pixels
+            pixels = bytes(wide)
+        lines.extend([border + pixels + border] * scale)
     lines.extend([blank] * PAD)
     return b"P5\n%d %d\n255\n" % (out_w, out_h) + b"".join(lines)
 
@@ -295,9 +492,16 @@ def clean(text: str) -> str:
 def ocr_event(ev: dict, lang: str) -> str:
     # One bitmap per text line is common; order them top to bottom.
     parts = []
-    for x, y, w, h, rle, pal in sorted(ev["objects"], key=lambda o: (o[1], o[0])):
-        if w and h:
-            parts.append(clean(ocr(render_pgm(w, h, rle, pal), lang)))
+    for x, y, w, h, data, pal in sorted(ev["objects"], key=lambda o: (o[1], o[0])):
+        if not (w and h):
+            continue
+        if isinstance(data, bytes):  # PGS run-length data
+            pgm = render_pgm(w, h, decode_rle(data, w, h), pal, 1)
+        else:  # VobSub: (packet, field offsets)
+            pgm = render_pgm(
+                w, h, decode_vobsub_rle(data[0], w, h, data[1]), pal, VOBSUB_SCALE
+            )
+        parts.append(clean(ocr(pgm, lang)))
     return "\n".join(p for p in parts if p)
 
 
@@ -337,6 +541,39 @@ def write_srt(cues: list[dict], out: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Track readers
+# ---------------------------------------------------------------------------
+
+
+def read_pgs_track(
+    path: Path, ordinal: int, tmp: Path, first_minutes: float | None
+) -> list[dict]:
+    sup = tmp / "track.sup"
+    extract_track(path, ordinal, sup, "sup", first_minutes)
+    return parse_pgs(sup.read_bytes())
+
+
+def read_vobsub_track(
+    path: Path, ordinal: int, tmp: Path, first_minutes: float | None
+) -> list[dict]:
+    # ffmpeg cannot write .idx/.sub, so cut the track into an .mks for mkvextract.
+    mks = tmp / "track.mks"
+    extract_track(path, ordinal, mks, "matroska", first_minutes)
+    r = subprocess.run(
+        ["mkvextract", str(mks), "tracks", f"0:{tmp / 'track.sub'}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    idx, data = tmp / "track.idx", tmp / "track.sub"
+    if r.returncode not in (0, 1) or not idx.exists() or not data.exists():
+        raise RuntimeError(f"mkvextract failed: {r.stderr.strip() or r.stdout.strip()}")
+    return parse_vobsub(
+        idx.read_text(encoding="utf-8", errors="replace"), data.read_bytes()
+    )
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -345,17 +582,25 @@ def process(path: Path, rel: Path, args: argparse.Namespace) -> dict:
     out_base = args.out_dir / rel
     out = out_base.with_name(out_base.name + f".{args.format}")
     if out.exists() and not args.force:
-        return {"path": str(path), "output": str(out), "skipped": "exists (use --force)"}
+        return {
+            "path": str(path),
+            "output": str(out),
+            "skipped": "exists (use --force)",
+        }
 
     ordinal, track = pick_track(path, args.lang, args.track_id)
     codec = track["codec"]
-    if "PGS" not in codec:
-        raise RuntimeError(f"unsupported subtitle codec '{codec}' (only HDMV PGS)")
+    if "PGS" in codec:
+        read_events = read_pgs_track
+    elif codec == "VobSub":
+        read_events = read_vobsub_track
+    else:
+        raise RuntimeError(
+            f"unsupported subtitle codec '{codec}' (only HDMV PGS and VobSub)"
+        )
 
     with tempfile.TemporaryDirectory(prefix="mkv-extract-subtitles-") as tmp:
-        sup = Path(tmp) / "track.sup"
-        extract_sup(path, ordinal, sup, args.first_minutes)
-        events = parse_pgs(sup.read_bytes())
+        events = read_events(path, ordinal, Path(tmp), args.first_minutes)
 
     cues = ocr_events(events, args.ocr_lang, args.jobs)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -373,19 +618,54 @@ def process(path: Path, rel: Path, args: argparse.Namespace) -> dict:
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Extract PGS subtitles from MKVs and OCR them to text.",
+        description="Extract PGS or VobSub subtitles from MKVs and OCR them to text.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    ap.add_argument("paths", nargs="+", type=Path, help=".mkv files or folders (recursive)")
-    ap.add_argument("--out-dir", type=Path, default=Path("mkv-extract-subtitles"), help="where transcripts go")
-    ap.add_argument("--format", choices=("txt", "srt"), default="txt", help="txt = '[H:MM:SS.mmm] line'")
-    ap.add_argument("--first-minutes", type=float, default=None, help="only the first N minutes (fast; enough to identify an episode)")
-    ap.add_argument("--lang", default="eng", help="subtitle track language to select (mkv language code)")
-    ap.add_argument("--track-id", type=int, default=None, help="mkvmerge track id; overrides --lang")
+    ap.add_argument(
+        "paths", nargs="+", type=Path, help=".mkv files or folders (recursive)"
+    )
+    ap.add_argument(
+        "--out-dir",
+        type=Path,
+        default=Path("mkv-extract-subtitles"),
+        help="where transcripts go",
+    )
+    ap.add_argument(
+        "--format",
+        choices=("txt", "srt"),
+        default="txt",
+        help="txt = '[H:MM:SS.mmm] line'",
+    )
+    ap.add_argument(
+        "--first-minutes",
+        type=float,
+        default=None,
+        help="only the first N minutes (fast; enough to identify an episode)",
+    )
+    ap.add_argument(
+        "--lang",
+        default="eng",
+        help="subtitle track language to select (mkv language code)",
+    )
+    ap.add_argument(
+        "--track-id", type=int, default=None, help="mkvmerge track id; overrides --lang"
+    )
     ap.add_argument("--ocr-lang", default="eng", help="tesseract language data to use")
-    ap.add_argument("--jobs", type=int, default=os.cpu_count() or 2, help="parallel tesseract processes")
-    ap.add_argument("--force", action="store_true", help="overwrite existing transcripts")
-    ap.add_argument("--agent", "--json", action="store_true", help="JSON Lines summary on stdout, no progress (or MKV_TOOLS_AGENT=1)")
+    ap.add_argument(
+        "--jobs",
+        type=int,
+        default=os.cpu_count() or 2,
+        help="parallel tesseract processes",
+    )
+    ap.add_argument(
+        "--force", action="store_true", help="overwrite existing transcripts"
+    )
+    ap.add_argument(
+        "--agent",
+        "--json",
+        action="store_true",
+        help="JSON Lines summary on stdout, no progress (or MKV_TOOLS_AGENT=1)",
+    )
     args = ap.parse_args()
 
     require_tools()
