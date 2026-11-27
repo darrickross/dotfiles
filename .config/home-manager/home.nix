@@ -51,6 +51,7 @@
       py.argcomplete # dotfiles/scripts/qr-codes/generate.py
       py.cryptography # dotfiles/scripts/certificates/convert-pfx.py
       py.guessit # dotfiles/scripts/video/rename-media.py
+      py.mutagen # dotfiles/scripts/music/ncs-grab.py
       py.jinja2 # dotfiles/scripts/qr-codes/generate.py
       py.pillow # dotfiles/scripts/pdf/convert_tif_jpg_to_pdf.py
       py.pypdf # dotfiles/scripts/pdf/<multiple>
@@ -214,6 +215,7 @@
     # via --password-stdin or an interactive no-echo prompt, never argv/env).
     convert-pfx = ''python3 "$(dotfiles-root)/scripts/certificates/convert-pfx.py"'';
 
+    ncs-grab = ''python3 "$(dotfiles-root)/scripts/music/ncs-grab.py"'';
     rename-media = ''python3 "$(dotfiles-root)/scripts/video/rename-media.py"'';
     mkv-info = ''python3 "$(dotfiles-root)/scripts/video/mkv-info.py"'';
     mkv-scan = ''python3 "$(dotfiles-root)/scripts/video/mkv-scan.py"'';
