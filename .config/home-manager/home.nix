@@ -36,10 +36,11 @@
     bat
     cspell # vscode plugin: streetsidesoftware.code-spell-checker; scripts/checks/spelling.py
     eza
-    ffmpeg # ffprobe used by rename-media.py
+    ffmpeg-full # ffprobe used by rename-media.py
     # fnm # Fast Node Manager - (VS Code plugin workflow)
     jq
     gh # github cli
+    lsdvd # Review DVDs
     mkvtoolnix
     nixfmt # vscode plugin: jnoortheen.nix-ide
     oh-my-posh

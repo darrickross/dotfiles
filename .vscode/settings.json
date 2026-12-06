@@ -7,5 +7,6 @@
   "files.associations": {
     "config": "ssh_config",
     "*.ssh_config": "ssh_config"
-  }
+  },
+  "cSpell.words": ["lsdvd"]
 }
