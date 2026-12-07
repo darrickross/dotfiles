@@ -85,6 +85,13 @@
       force = true;
     };
 
+    # Claude Code skill: sort ripped discs into Plex names. Only this one
+    # directory is linked, so other skills in ~/.claude/skills are untouched.
+    ".claude/skills/plex-media-sort/SKILL.md" = {
+      source = ../../../.claude/skills/plex-media-sort/SKILL.md;
+      force = true;
+    };
+
     # Canonical consumer guide for the secrets tooling, deployed to a
     # stable home path so any repo can reference it without knowing where
     # the dotfiles clone lives.

@@ -115,7 +115,7 @@
     #   };
     #   vendorHash = "sha256-pDtWGDKEnYq4wJYG+Rr5C1pWN/X92P+wvHrNm0Ldh+8=";
     # }))
-    tesseract # OCR for PGS subtitle bitmaps pulled from MKVs (episode identification)
+    tesseract # OCR for DVD/Blu-ray subtitle bitmaps pulled from MKVs (episode identification)
     tree
     tldr
     yq-go
