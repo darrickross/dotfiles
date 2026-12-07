@@ -29,11 +29,32 @@ JSON_LD_RE = re.compile(
 )
 
 
+VERBOSE = False
+
+
+def vlog(msg: str) -> None:
+    """Print a trace line to stderr when --verbose is set."""
+    if VERBOSE:
+        print(f"[verbose] {msg}", file=sys.stderr)
+
+
+class _LoggingRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        vlog(f"  -> {code} redirect to {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_LoggingRedirects)
+
+
 def fetch(url: str) -> tuple[bytes, str]:
     """GET url (following redirects); returns (body, final_url)."""
+    vlog(f"GET {url}")
     req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return resp.read(), resp.geturl()
+    with _OPENER.open(req, timeout=30) as resp:
+        body = resp.read()
+        vlog(f"  <- {resp.status} {len(body)} bytes from {resp.geturl()}")
+        return body, resp.geturl()
 
 
 def youtube_id(url: str) -> str:
@@ -49,11 +70,9 @@ def youtube_id(url: str) -> str:
 
 def ncs_url_from_youtube(url: str) -> str:
     vid = youtube_id(url)
-    out = subprocess.run(
-        ["yt-dlp", "-j", "--skip-download", f"https://www.youtube.com/watch?v={vid}"],
-        capture_output=True,
-        text=True,
-    )
+    cmd = ["yt-dlp", "-j", "--skip-download", f"https://www.youtube.com/watch?v={vid}"]
+    vlog(f"RUN {' '.join(cmd)}")
+    out = subprocess.run(cmd, capture_output=True, text=True)
     if out.returncode != 0:
         sys.exit(f"error: yt-dlp failed:\n{out.stderr.strip()}")
     description = json.loads(out.stdout).get("description") or ""
@@ -144,7 +163,12 @@ def main() -> None:
     ap.add_argument(
         "--dry-run", action="store_true", help="show what would be written, download nothing"
     )
+    ap.add_argument(
+        "--verbose", "-v", action="store_true", help="log every URL fetched (to stderr)"
+    )
     args = ap.parse_args()
+    global VERBOSE
+    VERBOSE = args.verbose
 
     host = urlparse(args.url).hostname or ""
     ncs_url = args.url if host.endswith("ncs.io") else ncs_url_from_youtube(args.url)
@@ -152,11 +176,20 @@ def main() -> None:
 
     body, final_url = fetch(ncs_url)  # follows redirect to canonical slug
     info = parse_track(body.decode("utf-8", "replace"))
-    print(f"Track:    {', '.join(info['artists'])} - {info['title']} ({info['date']}, {info['genre']})")
 
     folder = args.dest / safe(info["artists"][0]) / safe(info["title"])
     target = folder / f"01 - {safe(info['title'])}.mp3"
     print(f"Target:   {target}")
+    print(f"    Track:        {info['title']}")
+    print(f"    Artist:       {', '.join(info['artists'])}")
+    print(f"    Album:        {info['title']}")
+    print(f"    Album Artist: {info['artists'][0]}")
+    print(f"    Genres:       {info['genre']}")
+    print(f"    Year:         {info['date']}")
+    print(f"    ISRC:         {info['isrc']}")
+    print(f"    Label:        {info['label']}")
+    print(f"    MP3 Link:     {info['mp3']}")
+    print(f"    Photo Link:   {info['cover']}")
     if args.dry_run:
         return
     if target.exists():
