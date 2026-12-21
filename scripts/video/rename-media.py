@@ -8,6 +8,8 @@ before asking whether to apply them.
 """
 
 import argparse
+import contextlib
+import json
 import re
 import subprocess
 import sys
@@ -255,6 +257,29 @@ def guess_with_guessit(
             print(f"    {C.dim(key + ':')} {value!r}")
 
     title = str(g["title"]) if g.get("title") else None
+    # guessit reads "Part 2" / "Part II" as a multi-part split marker and drops
+    # it from the title, so "The Godfather Part 2" became "The Godfather". When
+    # the words sit right after the title in the name, they belong to the title.
+    if title and g.get("part") is not None:
+        words = r"[\s._-]+".join(map(re.escape, title.split()))
+        part_m = re.search(
+            words + r"[\s._-]+(part[\s._-]+(?:\d+|[ivx]+))\b", name, re.IGNORECASE
+        )
+        if part_m:
+            title = f"{title} {re.sub(r'[._-]+', ' ', part_m.group(1))}"
+    # guessit also splits "Mission Impossible - Fallout" at the dash and files
+    # "Fallout" under alternative_title. Re-join it when it follows the title.
+    alts = g.get("alternative_title") or []
+    if title and alts:
+        for alt in alts if isinstance(alts, list) else [alts]:
+            sep = r"[\s._–—-]+"
+            pattern = (
+                sep.join(map(re.escape, title.split()))
+                + sep
+                + sep.join(map(re.escape, str(alt).split()))
+            )
+            if re.search(pattern, name, re.IGNORECASE):
+                title = f"{title} - {alt}"
     year = str(g["year"]) if g.get("year") else None
 
     episode = ""
@@ -284,6 +309,7 @@ def normalize_resolution(res: str) -> str:
 def folder_matches_title(path: Path, title: str) -> bool:
     def norm(s: str) -> str:
         s = re.sub(r"\s*\(\d{4}\)", "", s)  # drop (year)
+        s = re.sub(r"\s*\{[^}]*\}", "", s)  # drop {edition-...} / {tmdb-...}
         s = re.sub(r"[\s\._\-]+", " ", s)
         return s.strip().lower()
 
@@ -525,6 +551,43 @@ def print_plain_table(files: list[MediaFile]) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Discovery / JSON
+# ---------------------------------------------------------------------------
+
+
+def find_media(root: Path, recursive: bool) -> list[Path]:
+    """Media files under root. Without recursion: root and its direct subfolders only."""
+    if root.is_file():
+        candidates = [root]
+    elif recursive:
+        candidates = list(root.rglob("*"))
+    else:
+        candidates = [*root.glob("*"), *root.glob("*/*")]
+    return sorted(
+        p for p in candidates if p.is_file() and p.suffix.lower() in (".mkv", ".mp4")
+    )
+
+
+def media_to_dict(f: MediaFile, status: str) -> dict:
+    return {
+        "status": status,
+        "path": str(f.path),
+        "current_name": f.path.name,
+        "proposed_name": f.proposed_name,
+        "title": f.title,
+        "year": f.year,
+        "episode": f.episode.lstrip(" -").strip() or None,
+        "resolution": f.resolution,
+        "codec": f.codec,
+        "ext": f.ext,
+        "edition": f.tail.strip() or None,
+        "folder_match": f.folder_match,
+        "missing_parts": f.missing_parts,
+        "skip_reason": f.skip_reason,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -551,7 +614,25 @@ def main() -> None:
         action="store_true",
         help="Print everything guessit parsed from each filename that needs analysis",
     )
+    parser.add_argument(
+        "-r",
+        "--recursive",
+        action="store_true",
+        help="Search every subfolder level (default: PATH and its direct subfolders only)",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print a JSON report of the scan to stdout and exit without renaming",
+    )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="With --json, also list files that are already correctly named",
+    )
     args = parser.parse_args()
+    # In JSON mode stdout carries only the report; everything else goes to stderr.
+    log_out = sys.stderr if args.json else sys.stdout
 
     # ------------------------------------------------------------------
     # Preflight checks
@@ -565,7 +646,7 @@ def main() -> None:
         )
     if errors:
         for e in errors:
-            print(C.red(f"Error: {e}"))
+            print(C.red(f"Error: {e}"), file=log_out)
         sys.exit(1)
 
     if not HAS_GUESSIT:
@@ -575,15 +656,16 @@ def main() -> None:
                     "WARNING: guessit is not installed — falling back to regex-only "
                     "parsing (titles, years, episodes and editions will be less accurate)."
                 )
-            )
+            ),
+            file=log_out,
         )
 
     root = Path(args.root).resolve()
     if not root.exists():
-        print(C.red(f"Error: '{root}' does not exist."))
+        print(C.red(f"Error: '{root}' does not exist."), file=log_out)
         sys.exit(1)
 
-    console = Console() if HAS_RICH else None
+    console = Console(file=log_out) if HAS_RICH else None
 
     # ------------------------------------------------------------------
     # Scan
@@ -592,10 +674,9 @@ def main() -> None:
     if HAS_RICH:
         console.print(f"\n[bold blue]Scanning:[/bold blue] {root}")
     else:
-        print(f"\n{C.bold(C.blue('Scanning:'))} {root}")
+        print(f"\n{C.bold(C.blue('Scanning:'))} {root}", file=log_out)
 
-    candidates = [root] if root.is_file() else root.rglob("*")
-    all_files = sorted(p for p in candidates if p.suffix.lower() in (".mkv", ".mp4"))
+    all_files = find_media(root, args.recursive)
     found_count = len(all_files)
 
     already_ok: list[MediaFile] = []
@@ -603,9 +684,44 @@ def main() -> None:
     unresolvable: list[MediaFile] = []
 
     term_w = console.width if HAS_RICH and console else 80
+    show_progress = not (args.verbose or args.debug_guessit or args.json)
 
+    with contextlib.redirect_stdout(log_out):
+        scan(all_files, root, args, console, term_w, show_progress,
+             already_ok, to_rename, unresolvable)
+
+    if show_progress:
+        sys.stdout.write(f"\r{' ' * term_w}\r")
+        sys.stdout.flush()
+
+    if args.json:
+        report = {
+            "root": str(root),
+            "recursive": args.recursive,
+            "summary": {
+                "found": found_count,
+                "already_correct": len(already_ok),
+                "need_rename": len(to_rename),
+                "unresolvable": len(unresolvable),
+            },
+            "files": [
+                *(media_to_dict(f, "rename") for f in to_rename),
+                *(media_to_dict(f, "unresolvable") for f in unresolvable),
+                *(media_to_dict(f, "ok") for f in (already_ok if args.all else [])),
+            ],
+        }
+        json.dump(report, sys.stdout, indent=2)
+        print()
+        return
+
+    report_and_apply(console, found_count, already_ok, to_rename, unresolvable)
+
+
+def scan(all_files, root, args, console, term_w, show_progress,
+         already_ok, to_rename, unresolvable) -> None:
+    found_count = len(all_files)
     for i, path in enumerate(all_files, 1):
-        if not (args.verbose or args.debug_guessit):
+        if show_progress:
             rel = str(path.relative_to(root if root.is_dir() else root.parent))
             label = f"  [{i}/{found_count}] "
             max_name = term_w - len(label)
@@ -632,10 +748,8 @@ def main() -> None:
         else:
             already_ok.append(media)
 
-    if not (args.verbose or args.debug_guessit):
-        sys.stdout.write(f"\r{' ' * term_w}\r")
-        sys.stdout.flush()
 
+def report_and_apply(console, found_count, already_ok, to_rename, unresolvable) -> None:
     # ------------------------------------------------------------------
     # Scan summary
     # ------------------------------------------------------------------
