@@ -31,6 +31,10 @@
       source = ../../../.ssh/configs/github.ssh_config;
       force = true;
     };
+    ".ssh/configs/homelab.ssh_config" = {
+      source = ../../../.ssh/configs/homelab.ssh_config;
+      force = true;
+    };
 
     # AWS CLI defaults (no credentials — those are never tracked).
     ".aws/config" = {
