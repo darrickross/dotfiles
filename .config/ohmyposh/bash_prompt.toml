@@ -208,8 +208,9 @@ version                = 3
       '{{if eq .Code 0}}p:prompt_ok_fg{{end}}',
     ]
     style = 'plain'
-    template = '❯'
-    type = 'text'
+    # Exit code, right-aligned to 3 characters (0-255) so the arrow never moves
+    template = '{{ printf "%3d" .Code }} ❯'
+    type     = 'text'
 
     [blocks.segments.properties]
       cache_duration = 'none'
