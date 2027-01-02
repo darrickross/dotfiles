@@ -42,6 +42,7 @@ version                = 3
   git_bg         = 'transparent'
   git_branch_fg  = 'yellow'
   git_changes_fg = 'red'
+  git_stash_fg   = 'cyan'
 
   hostname_bg = 'transparent'
   hostname_fg = 'cyan'
@@ -156,13 +157,14 @@ version                = 3
     background = 'p:git_bg'
     foreground = 'p:git_fg'
     style      = 'plain'
-    template   = ' <p:git_branch_fg>{{ .HEAD }}</><p:git_changes_fg>{{ if or (.Working.Changed) (.Staging.Changed) }} *{{ end }}</><p:git_behind_fg>{{ if gt .Behind 0 }} ⇣{{ end }}</><p:git_ahead_fg>{{ if gt .Ahead 0 }} ⇡{{ end }}</>'
+    template   = ' <p:git_stash_fg>{{ if gt .StashCount 0 }}📦{{ .StashCount }} {{ end }}</><p:git_branch_fg>{{ .HEAD }}</><p:git_changes_fg>{{ if or (.Working.Changed) (.Staging.Changed) }} *{{ end }}</><p:git_behind_fg>{{ if gt .Behind 0 }} ⇣{{ end }}</><p:git_ahead_fg>{{ if gt .Ahead 0 }} ⇡{{ end }}</>'
     type       = 'git'
 
     [blocks.segments.properties]
-      branch_icon    = ' '   # This character is a git branch icon
-      cache_duration = 'none'
-      fetch_status   = true
+      branch_icon       = ' '   # This character is a git branch icon
+      cache_duration    = 'none'
+      fetch_stash_count = true
+      fetch_status      = true
 
   [[blocks.segments]]
     # https://ohmyposh.dev/docs/segments/system/executiontime
