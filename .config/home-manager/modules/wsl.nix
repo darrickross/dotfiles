@@ -5,12 +5,56 @@
 # `gpgconf`, which must resolve to the aliased Windows binary set in the
 # first block.  Merging them into one block would cause SC2262 (alias not
 # yet in effect).  See https://www.shellcheck.net/wiki/SC2262
-{ config, lib, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
   # Single source of truth for the Windows Gpg4win install location — used
   # by the gpg wrapper and every alias below. If Gpg4win moves (e.g. a
   # future installer drops the "(x86)" directory), change it here only.
   gpg4win = "/mnt/c/Program Files (x86)/GnuPG/bin";
+
+  # Windows OpenSSH helper that performs FIDO2 (sk) key operations. Used by
+  # interactive shells and by the ssh-agent-sudo service.
+  sshSkHelper = "/mnt/c/Program Files/OpenSSH/ssh-sk-helper.exe";
+
+  # Socket of the sudo-only agent. .ssh/configs/homelab.ssh_config names the
+  # same path; keep the two in sync.
+  sudoAgentSock = "${config.home.homeDirectory}/.ssh/agent-sudo.sock";
+
+  # Loads the sudo keys into the agent once it answers. The glob matches only
+  # yubikey_sudo_NN: never widen it to the yubikey_sk_* login keys, because a
+  # forwarded agent must not be able to log in to other hosts. No -h (such
+  # keys refuse pam_rssh's challenge) and no -c (no askpass on WSL).
+  loadSudoKeys = pkgs.writeShellApplication {
+    name = "ssh-agent-sudo-load-keys";
+    text = ''
+      export SSH_AUTH_SOCK="${sudoAgentSock}"
+      export SSH_ASKPASS_REQUIRE=never
+
+      # ssh-add -l exits 2 until the agent accepts connections
+      # (0 = has keys, 1 = running but empty).
+      for _ in {1..50}; do
+        rc=0
+        /usr/bin/ssh-add -l >/dev/null 2>&1 || rc=$?
+        [[ $rc -ne 2 ]] && break
+        sleep 0.1
+      done
+      if [[ $rc -eq 2 ]]; then
+        echo "agent did not come up on $SSH_AUTH_SOCK" >&2
+        exit 1
+      fi
+
+      shopt -s nullglob
+      for key in "$HOME"/.ssh/yubikey_sudo_[0-9][0-9]; do
+        # One bad key file must not take down the agent for the others.
+        /usr/bin/ssh-add "$key" </dev/null || echo "could not load $key" >&2
+      done
+    '';
+  };
 in
 {
   # This module forwards YubiKey/GPG/SSH operations to Windows-side binaries
@@ -84,6 +128,27 @@ in
     '';
   };
 
+  # Dedicated ssh-agent, forwarded to the homelab hosts so their sudo
+  # (pam_rssh) can ask the YubiKey for a signature. It is deliberately not
+  # exported as SSH_AUTH_SOCK; only .ssh/configs/homelab.ssh_config uses it.
+  # After creating a new yubikey_sudo_NN key, load it with:
+  #   systemctl --user restart ssh-agent-sudo
+  systemd.user.services.ssh-agent-sudo = {
+    Unit.Description = "ssh-agent holding only the YubiKey sudo keys";
+    Service = {
+      # Without the Windows helper the agent cannot sign with sk keys. The
+      # inner quotes are systemd's: the path contains a space.
+      Environment = [ ''"SSH_SK_HELPER=${sshSkHelper}"'' ];
+      # A socket left by an unclean shutdown would make ssh-agent refuse to start.
+      ExecStartPre = "/usr/bin/rm -f ${sudoAgentSock}";
+      # Ubuntu's OpenSSH, matching the /usr/bin/ssh client.
+      ExecStart = "/usr/bin/ssh-agent -D -a ${sudoAgentSock}";
+      ExecStartPost = lib.getExe loadSudoKeys;
+      Restart = "on-failure";
+    };
+    Install.WantedBy = [ "default.target" ];
+  };
+
   programs.bash.initExtra = ''
     if grep -qEi "(Microsoft|WSL)" /proc/version &>/dev/null; then
 
@@ -91,7 +156,7 @@ in
       alias clipboard="/mnt/c/WINDOWS/system32/clip.exe"
 
       # Hardware-backed SSH key support via Windows OpenSSH.
-      export SSH_SK_HELPER="/mnt/c/Program Files/OpenSSH/ssh-sk-helper.exe"
+      export SSH_SK_HELPER="${sshSkHelper}"
 
       # Route all GPG operations through the Windows GnuPG installation.
       # The single quotes end up inside the alias value so the space- and

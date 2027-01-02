@@ -322,6 +322,56 @@ These steps are safe to run at any time. Make sure the YubiKey is available on t
    hms
    ```
 
+#### Sudo on Homelab Hosts (forwarded ssh-agent)
+
+The homelab NixOS hosts have no sudo password. Their sudo asks a forwarded ssh-agent to sign a challenge, and the YubiKey asks for your PIN and a touch. Home Manager sets up both halves:
+
+- The `ssh-agent-sudo` systemd user service runs an agent at `~/.ssh/agent-sudo.sock`. It loads only the `~/.ssh/yubikey_sudo_NN` keys, never the `yubikey_sk_NN` login keys, so a compromised host can't use the agent to log in elsewhere.
+- [`.ssh/configs/homelab.ssh_config`](.ssh/configs/homelab.ssh_config) forwards that agent to the listed hosts only.
+
+> [!WARNING]
+> Root on a host you are connected to can ask your agent for signatures. Never approve a YubiKey prompt you didn't just cause.
+
+##### Create a Sudo Key (once per YubiKey)
+
+1. Insert YubiKey `NN` and create the key. Leave the passphrase empty, because the service can't prompt for one; the YubiKey PIN protects the key:
+
+   ```bash
+   ssh-keygen -t ed25519-sk -O resident -O verify-required -O application=ssh:sudo \
+     -C yubikey_sudo_NN -f ~/.ssh/yubikey_sudo_NN
+   ```
+
+2. Load it into the agent. This doesn't need a touch:
+
+   ```bash
+   systemctl --user restart ssh-agent-sudo
+   ```
+
+3. Add the public key to the homelab repo, in `nixos/modules/admin-yubikeys.nix`.
+
+##### Add a Host
+
+Append its names to the `Host` line in `.ssh/configs/homelab.ssh_config`, then run `hms`.
+
+##### Verify
+
+```bash
+# Lists only the yubikey_sudo_NN keys
+SSH_AUTH_SOCK=~/.ssh/agent-sudo.sock ssh-add -l
+
+# Prints a signature after PIN + touch
+echo hi | SSH_AUTH_SOCK=~/.ssh/agent-sudo.sock ssh-keygen -Y sign -n test -f ~/.ssh/yubikey_sudo_00.pub
+
+# Shows the socket path for a homelab host, and "no" for anything else
+ssh -G fwd00 | grep -i forwardagent
+ssh -G github.com | grep -i forwardagent
+
+# On a real connection: lists the same keys from the remote side
+ssh fwd00 ssh-add -l
+```
+
+If something fails, check `journalctl --user -u ssh-agent-sudo`.
+
 ---
 
 ## Bitwarden Setup

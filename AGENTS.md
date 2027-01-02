@@ -34,6 +34,11 @@ This machine runs Linux under WSL2. Several tools forward to Windows binaries to
 - **GPG** — `~/.local/bin/gpg` is a wrapper (deployed by `wsl.nix`) that forwards to the Gpg4win `gpg.exe` on WSL and falls through to the system gpg elsewhere. The tracked `.gitconfig` stays portable: it `[include]`s `~/.gitconfig.local`, a file `wsl.nix` generates with the machine's absolute `gpg.program` path (git skips the include where the file is absent). Interactive shells additionally alias the full gpg tool family to the Windows binaries
 - **age-plugin-yubikey** — `~/.local/bin/age-plugin-yubikey` is a wrapper that calls the Windows `.exe`; do not replace it with a Linux binary or the YubiKey age identity will stop working
 - **SSH SK helper** — `SSH_SK_HELPER` points to `/mnt/c/Program Files/OpenSSH/ssh-sk-helper.exe`
+- **Sudo agent** — the `ssh-agent-sudo` systemd user service (`wsl.nix`) runs an ssh-agent at `~/.ssh/agent-sudo.sock`, forwarded only to the homelab hosts listed in `.ssh/configs/homelab.ssh_config`, whose sudo (`pam_rssh`) has the YubiKey sign a challenge. Rules:
+  - It holds only `~/.ssh/yubikey_sudo_NN` keys, never the `yubikey_sk_*` login keys: a forwarded agent must not be able to log in elsewhere
+  - Never load keys with `ssh-add -h` (constrained keys refuse `pam_rssh`'s challenge) or `ssh-add -c` (no askpass on WSL)
+  - Never set `ForwardAgent` globally or export this socket as `SSH_AUTH_SOCK`
+  - Keep `IdentityAgent` next to `ForwardAgent`: ssh silently skips forwarding when its own agent socket is dead, even if `ForwardAgent` names a live one, and `SSH_AUTH_SOCK` here is the Windows gpg-agent socket, which WSL cannot use
 - YubiKey USB is **not** forwarded to WSL via usbipd; all YubiKey operations must go through these Windows wrappers
 - `modules/wsl.nix` refuses to activate off WSL2: an activation-time check aborts `home-manager switch` before writing anything. When porting this config to a non-WSL machine, remove `./modules/wsl.nix` from the imports in `home.nix`
 

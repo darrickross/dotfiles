@@ -95,6 +95,7 @@ words:
   - pypdf
   - readlink
   - rprompt
+  - rssh
   - rxvt
   - SESS
   - setaf
