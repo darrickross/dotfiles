@@ -262,23 +262,6 @@
       mapfile -t COMPREPLY < <(compgen -W "--update-global-user-list --copy-and-delete --dry-run --help" -- "$cur")
     }
     complete -F _cspell_import_complete cspell-import
-
-    # Warn when any .nix file in the home-manager config is newer than the
-    # last `home-manager switch`, so you don't forget to apply changes.
-    if [[ -z "''${_HM_CHECKED:-}" ]]; then
-      export _HM_CHECKED=1
-      _hm_profile="$HOME/.local/state/nix/profiles/home-manager"
-      if [[ -L "$_hm_profile" ]]; then
-        _hm_switch_time=$(stat -c %Y "$_hm_profile")
-        _hm_newer=$(find -L "$HOME/.config/home-manager" -name "*.nix" \
-          -newermt "@$_hm_switch_time" 2>/dev/null | head -1)
-        if [[ -n "$_hm_newer" ]]; then
-          echo "home-manager: config changed since last switch — run 'hms' to apply" >&2
-        fi
-        unset _hm_newer
-      fi
-      unset _hm_profile
-    fi
   '';
 
   # ---------------------------------------------------------------------------

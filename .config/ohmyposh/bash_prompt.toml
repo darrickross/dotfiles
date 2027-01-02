@@ -42,9 +42,13 @@ version                = 3
   git_bg         = 'transparent'
   git_branch_fg  = 'yellow'
   git_changes_fg = 'red'
+  git_stash_fg   = 'cyan'
 
   hostname_bg = 'transparent'
   hostname_fg = 'cyan'
+
+  jobs_bg = 'transparent'
+  jobs_fg = 'yellow'
 
   prompt_err_bg = 'transparent'
   prompt_err_fg = 'red'
@@ -53,6 +57,9 @@ version                = 3
 
   python_venv_bg = 'transparent'
   python_venv_fg = 'yellow'
+
+  hms_stale_bg = 'transparent'
+  hms_stale_fg = '208'
 
   ssh_session_bg = 'transparent'
   ssh_session_fg = 'red'
@@ -83,6 +90,15 @@ version                = 3
     [blocks.segments.properties]
       cache_duration = 'none'
       time_format    = '15:04:05'
+
+  [[blocks.segments]]
+    # https://ohmyposh.dev/docs/segments/system/text
+    # Background and suspended (Ctrl-Z) jobs, always shown
+    background = 'p:jobs_bg'
+    foreground = 'p:jobs_fg'
+    style      = 'plain'
+    template   = '⏳{{ .Jobs }} '
+    type       = 'text'
 
   [[blocks.segments]]
     # https://ohmyposh.dev/docs/segments/languages/python
@@ -153,13 +169,14 @@ version                = 3
     background = 'p:git_bg'
     foreground = 'p:git_fg'
     style      = 'plain'
-    template   = ' <p:git_branch_fg>{{ .HEAD }}</><p:git_changes_fg>{{ if or (.Working.Changed) (.Staging.Changed) }} *{{ end }}</><p:git_behind_fg>{{ if gt .Behind 0 }} ⇣{{ end }}</><p:git_ahead_fg>{{ if gt .Ahead 0 }} ⇡{{ end }}</>'
+    template   = ' <p:git_stash_fg>{{ if gt .StashCount 0 }}📦{{ .StashCount }} {{ end }}</><p:git_branch_fg>{{ .HEAD }}</><p:git_changes_fg>{{ if or (.Working.Changed) (.Staging.Changed) }} *{{ end }}</><p:git_behind_fg>{{ if gt .Behind 0 }} ⇣{{ end }}</><p:git_ahead_fg>{{ if gt .Ahead 0 }} ⇡{{ end }}</>'
     type       = 'git'
 
     [blocks.segments.properties]
-      branch_icon    = ' '   # This character is a git branch icon
-      cache_duration = 'none'
-      fetch_status   = true
+      branch_icon       = ' '   # This character is a git branch icon
+      cache_duration    = 'none'
+      fetch_stash_count = true
+      fetch_status      = true
 
   [[blocks.segments]]
     # https://ohmyposh.dev/docs/segments/system/executiontime
@@ -174,6 +191,15 @@ version                = 3
       cache_duration = 'none'
       style          = 'round'
       threshold      = 5000
+
+  [[blocks.segments]]
+    # https://ohmyposh.dev/docs/segments/system/text
+    # DOTFILES_STALE is set by set_poshcontext in modules/bash/prompt.nix
+    background = 'p:hms_stale_bg'
+    foreground = 'p:hms_stale_fg'
+    style      = 'plain'
+    template   = '{{ if .Env.DOTFILES_STALE }} ⚠ hms ⚠{{ end }}'
+    type       = 'text'
 
 # ==============================================================================
 # Prompt line
@@ -194,8 +220,9 @@ version                = 3
       '{{if eq .Code 0}}p:prompt_ok_fg{{end}}',
     ]
     style = 'plain'
-    template = '❯'
-    type = 'text'
+    # Exit code, right-aligned to 3 characters (0-255) so the arrow never moves
+    template = '{{ printf "%3d" .Code }} ❯'
+    type     = 'text'
 
     [blocks.segments.properties]
       cache_duration = 'none'
