@@ -54,6 +54,9 @@ version                = 3
   python_venv_bg = 'transparent'
   python_venv_fg = 'yellow'
 
+  hms_stale_bg = 'transparent'
+  hms_stale_fg = '208'
+
   ssh_session_bg = 'transparent'
   ssh_session_fg = 'red'
 
@@ -174,6 +177,15 @@ version                = 3
       cache_duration = 'none'
       style          = 'round'
       threshold      = 5000
+
+  [[blocks.segments]]
+    # https://ohmyposh.dev/docs/segments/system/text
+    # DOTFILES_STALE is set by set_poshcontext in modules/bash/prompt.nix
+    background = 'p:hms_stale_bg'
+    foreground = 'p:hms_stale_fg'
+    style      = 'plain'
+    template   = '{{ if .Env.DOTFILES_STALE }} ⚠ hms ⚠{{ end }}'
+    type       = 'text'
 
 # ==============================================================================
 # Prompt line
