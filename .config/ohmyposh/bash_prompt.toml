@@ -47,6 +47,9 @@ version                = 3
   hostname_bg = 'transparent'
   hostname_fg = 'cyan'
 
+  jobs_bg = 'transparent'
+  jobs_fg = 'yellow'
+
   prompt_err_bg = 'transparent'
   prompt_err_fg = 'red'
   prompt_ok_bg  = 'transparent'
@@ -87,6 +90,15 @@ version                = 3
     [blocks.segments.properties]
       cache_duration = 'none'
       time_format    = '15:04:05'
+
+  [[blocks.segments]]
+    # https://ohmyposh.dev/docs/segments/system/text
+    # Background and suspended (Ctrl-Z) jobs, always shown
+    background = 'p:jobs_bg'
+    foreground = 'p:jobs_fg'
+    style      = 'plain'
+    template   = '⏳{{ .Jobs }} '
+    type       = 'text'
 
   [[blocks.segments]]
     # https://ohmyposh.dev/docs/segments/languages/python
